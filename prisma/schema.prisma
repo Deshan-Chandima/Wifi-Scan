@@ -1,0 +1,246 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model NetworkProfile {
+  id             String               @id @default(cuid())
+  fingerprint    String               @unique
+  name           String
+  ssid           String?
+  bssid          String?
+  interfaceName  String
+  connectionType String               @default("wifi")
+  localIp        String?
+  gatewayIp      String?
+  gatewayMac     String?
+  subnetMask     String?
+  subnetCidr     String?
+  dnsServersJson String               @default("[]")
+  isActive       Boolean              @default(false)
+  firstSeenAt    DateTime             @default(now())
+  lastSeenAt     DateTime             @updatedAt
+
+  interfaces     NetworkInterface[]
+  routers        RouterConnection[]
+  devices        Device[]
+  observations   DeviceObservation[]
+  traffic        TrafficMeasurement[]
+  dnsActivities  DNSActivity[]
+  events         NetworkEvent[]
+  alerts         Alert[]
+
+  @@index([isActive])
+  @@index([lastSeenAt])
+}
+
+model NetworkInterface {
+  id               String          @id @default(cuid())
+  networkProfileId String?
+  name             String          @unique
+  description      String?
+  connectionType   String          @default("unknown")
+  ipv4Address      String?
+  subnetMask       String?
+  macAddress       String?
+  gatewayIp        String?
+  dnsServersJson   String          @default("[]")
+  ssid             String?
+  status           String          @default("unknown")
+  isWifi           Boolean         @default(false)
+  isSelected       Boolean         @default(false)
+  updatedAt        DateTime        @updatedAt
+
+  networkProfile   NetworkProfile? @relation(fields: [networkProfileId], references: [id], onDelete: SetNull)
+
+  @@index([networkProfileId])
+  @@index([isSelected])
+}
+
+model RouterConnection {
+  id               String         @id @default(cuid())
+  networkProfileId String
+  name             String
+  adapterType      String
+  host             String
+  port             Int            @default(161)
+  username         String?
+  credentialRef    String?
+  tlsVerify        Boolean        @default(true)
+  optionsJson      String         @default("{}")
+  status           String         @default("disconnected")
+  authStatus       String         @default("unauthenticated")
+  capabilitiesJson String         @default("{}")
+  firmwareVersion  String?
+  model            String?
+  lastSyncAt       DateTime?
+  lastError        String?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  networkProfile   NetworkProfile @relation(fields: [networkProfileId], references: [id], onDelete: Cascade)
+
+  @@index([networkProfileId])
+  @@index([adapterType])
+  @@index([status])
+}
+
+model Device {
+  id               String               @id @default(cuid())
+  networkProfileId String
+  identityKey      String
+  hostname         String?
+  customLabel      String?
+  notes            String?
+  ipAddress        String?
+  macAddress       String?
+  isRandomizedMac  Boolean              @default(false)
+  vendor           String?
+  deviceType       String               @default("unknown")
+  status           String               @default("online")
+  isKnown          Boolean              @default(false)
+  missedScans      Int                  @default(0)
+  discoverySource  String               @default("arp")
+  firstSeenAt      DateTime             @default(now())
+  lastSeenAt       DateTime             @default(now())
+
+  networkProfile   NetworkProfile       @relation(fields: [networkProfileId], references: [id], onDelete: Cascade)
+  observations     DeviceObservation[]
+  traffic          TrafficMeasurement[]
+  dnsActivities    DNSActivity[]
+  events           NetworkEvent[]
+
+  @@unique([networkProfileId, identityKey])
+  @@index([networkProfileId, status])
+  @@index([networkProfileId, ipAddress])
+  @@index([networkProfileId, macAddress])
+  @@index([lastSeenAt])
+}
+
+model DeviceObservation {
+  id               String         @id @default(cuid())
+  deviceId         String
+  networkProfileId String
+  source           String
+  ipAddress        String?
+  macAddress       String?
+  status           String
+  rttMs            Float?
+  observedAt       DateTime       @default(now())
+
+  device           Device         @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  networkProfile   NetworkProfile @relation(fields: [networkProfileId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, observedAt])
+  @@index([networkProfileId, observedAt])
+}
+
+model TrafficMeasurement {
+  id               String         @id @default(cuid())
+  networkProfileId String
+  deviceId         String?
+  source           String
+  granularity      String         @default("live")
+  uploadBytes      BigInt         @default(0)
+  downloadBytes    BigInt         @default(0)
+  uploadRateBps    BigInt         @default(0)
+  downloadRateBps  BigInt         @default(0)
+  periodStart      DateTime
+  periodEnd        DateTime
+  recordedAt       DateTime       @default(now())
+
+  networkProfile   NetworkProfile @relation(fields: [networkProfileId], references: [id], onDelete: Cascade)
+  device           Device?        @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([networkProfileId, granularity, recordedAt])
+  @@index([deviceId, granularity, recordedAt])
+  @@index([source])
+}
+
+model DNSActivity {
+  id               String         @id @default(cuid())
+  networkProfileId String
+  deviceId         String?
+  deviceIp         String
+  domain           String
+  recordType       String         @default("A")
+  responseStatus   String         @default("NOERROR")
+  source           String
+  queriedAt        DateTime       @default(now())
+
+  networkProfile   NetworkProfile @relation(fields: [networkProfileId], references: [id], onDelete: Cascade)
+  device           Device?        @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+
+  @@index([networkProfileId, queriedAt])
+  @@index([networkProfileId, domain])
+  @@index([deviceId, queriedAt])
+  @@index([deviceIp])
+}
+
+model NetworkEvent {
+  id               String         @id @default(cuid())
+  networkProfileId String?
+  deviceId         String?
+  type             String
+  severity         String         @default("info")
+  title            String
+  message          String
+  metadataJson     String         @default("{}")
+  occurredAt       DateTime       @default(now())
+
+  networkProfile   NetworkProfile? @relation(fields: [networkProfileId], references: [id], onDelete: SetNull)
+  device           Device?         @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  alerts           Alert[]
+
+  @@index([networkProfileId, occurredAt])
+  @@index([type])
+  @@index([severity])
+}
+
+model Alert {
+  id               String          @id @default(cuid())
+  networkProfileId String?
+  eventId          String?
+  ruleType         String
+  severity         String          @default("warning")
+  title            String
+  message          String
+  acknowledged     Boolean         @default(false)
+  acknowledgedAt   DateTime?
+  createdAt        DateTime        @default(now())
+
+  networkProfile   NetworkProfile? @relation(fields: [networkProfileId], references: [id], onDelete: SetNull)
+  event            NetworkEvent?   @relation(fields: [eventId], references: [id], onDelete: SetNull)
+
+  @@index([acknowledged, createdAt])
+  @@index([networkProfileId, createdAt])
+}
+
+model MonitoringConfiguration {
+  id                     String   @id @default("default")
+  selectedInterfaceName  String?
+  discoveryIntervalSec   Int      @default(60)
+  routerPollIntervalSec  Int      @default(15)
+  pingTimeoutMs          Int      @default(800)
+  offlineGraceScans      Int      @default(3)
+  maxConcurrentPings     Int      @default(16)
+  enableIcmpScan         Boolean  @default(true)
+  enableMdnsDiscovery    Boolean  @default(true)
+  flowCollectorEnabled   Boolean  @default(false)
+  netflowPort            Int      @default(2055)
+  sflowPort              Int      @default(6343)
+  dnsSyslogEnabled       Boolean  @default(false)
+  dnsSyslogPort          Int      @default(5514)
+  dnsConnectorsJson      String   @default("[]")
+  retentionDays          Int      @default(30)
+  alertThresholdsJson    String   @default("{\"highBandwidthMbps\":100,\"alertOnNewDevice\":true,\"alertOnUnknownDevice\":true,\"alertOnDeviceDisconnect\":false,\"alertOnNetworkChange\":true,\"alertOnRouterFailure\":true}")
+  autoStart              Boolean  @default(false)
+  minimizeToTray         Boolean  @default(true)
+  demoModeEnabled        Boolean  @default(false)
+  authorizedAcknowledged Boolean  @default(true)
+  updatedAt              DateTime @updatedAt
+}

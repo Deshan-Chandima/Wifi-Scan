@@ -1,0 +1,7 @@
+# NetScope Python Network Agent (Optional Helper)
+# Uses Python 3.12 stdlib for health checks, Npcap detection, and JSON-Lines IPC.
+# Optional packet-metadata capture requires:
+#   1. User-installed Npcap driver (https://npcap.com/#download)
+#   2. pip install scapy
+# NetScope NEVER silently installs drivers or elevated services.
+scapy>=2.6.0
