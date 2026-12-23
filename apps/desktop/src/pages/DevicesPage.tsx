@@ -16,15 +16,23 @@ export function DevicesPage({
   onScanNow: () => void;
 }) {
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('online');
   const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [hideInfra, setHideInfra] = useState(true);
   const [sortKey, setSortKey] = useState<SortKey>('lastSeenAt');
   const [sortAsc, setSortAsc] = useState(false);
+
+  const clientCount = useMemo(
+    () => devices.filter((d) => d.deviceType !== 'router' && d.deviceType !== 'ap').length,
+    [devices],
+  );
+  const infraCount = devices.length - clientCount;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return devices
       .filter((d) => {
+        if (hideInfra && (d.deviceType === 'router' || d.deviceType === 'ap')) return false;
         if (statusFilter !== 'all' && statusFilter !== 'unknown_only' && d.status !== statusFilter) return false;
         if (statusFilter === 'unknown_only' && d.isKnown) return false;
         if (typeFilter !== 'all' && d.deviceType !== typeFilter) return false;
@@ -78,7 +86,26 @@ export function DevicesPage({
 
       {/* Filters */}
       <Card className="flex flex-wrap items-center gap-3 p-4">
-        <div className="relative min-w-[240px] flex-1">
+        <div className="flex rounded-lg border border-slate-700/80 bg-slate-900/70 p-0.5 text-xs">
+          <button
+            onClick={() => setHideInfra(true)}
+            className={`rounded-md px-3 py-1.5 font-medium transition ${
+              hideInfra ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Clients ({clientCount})
+          </button>
+          <button
+            onClick={() => setHideInfra(false)}
+            className={`rounded-md px-3 py-1.5 font-medium transition ${
+              !hideInfra ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            All incl. Router ({clientCount + infraCount})
+          </button>
+        </div>
+
+        <div className="relative min-w-[200px] flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
           <input
             type="text"
@@ -180,7 +207,7 @@ export function DevicesPage({
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
                         <span className="font-semibold text-white">
-                          {dev.customLabel || dev.hostname || dev.ipAddress || 'Unnamed Device'}
+                          {dev.customLabel || dev.hostname || 'Unknown Host'}
                         </span>
                         {!dev.isKnown && (
                           <span title="Unknown / unlabeled device" className="text-amber-400">
@@ -188,12 +215,15 @@ export function DevicesPage({
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
                         <DataSourcePill source={dev.discoverySource} />
                         {dev.isRandomizedMac && (
                           <span className="rounded border border-amber-500/25 bg-amber-500/10 px-1 py-0.5 text-[9px] text-amber-300">
                             Randomized MAC
                           </span>
+                        )}
+                        {!dev.customLabel && !dev.hostname && (
+                          <span className="italic text-slate-500">Click to set label</span>
                         )}
                       </div>
                     </td>

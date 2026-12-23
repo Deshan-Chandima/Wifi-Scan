@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import dns from 'node:dns/promises';
@@ -7,7 +8,7 @@ import type { DeviceDTO, NetworkProfileDTO, RouterDhcpLease, RouterDiscoveredDev
 import { toDeviceDTO } from '../database/serializers';
 import { parseArpTable, parsePingRttMs } from './parsers';
 import { inferDeviceType, lookupVendor } from './oui';
-import { runMdnsDiscovery } from './mdns';
+import { isCleanHostname, runMdnsDiscovery } from './mdns';
 import type { EventService } from '../events/eventBus';
 
 const execFileAsync = promisify(execFile);
@@ -56,16 +57,174 @@ async function pingHost(ip: string, timeoutMs: number, signal?: AbortSignal): Pr
   }
 }
 
-async function reverseDns(ip: string): Promise<string | null> {
+async function reverseDns(ip: string, gatewayIp?: string | null): Promise<string | null> {
+  // 1. Try querying the router/gateway directly (many home/4G CPE routers resolve DHCP client names)
+  if (gatewayIp && isValidIpv4(gatewayIp)) {
+    try {
+      const resolver = new dns.Resolver();
+      resolver.setServers([gatewayIp]);
+      const names = await Promise.race([
+        resolver.reverse(ip),
+        new Promise<string[]>((_, rej) => setTimeout(() => rej(new Error('timeout')), 700)),
+      ]);
+      const clean = names[0]?.replace(/\.$/, '').trim();
+      if (clean && clean !== ip) return clean;
+    } catch {
+      // fall through to system resolver
+    }
+  }
+
+  // 2. System reverse DNS fallback
   try {
     const names = await Promise.race([
       dns.reverse(ip),
-      new Promise<string[]>((_, rej) => setTimeout(() => rej(new Error('timeout')), 800)),
+      new Promise<string[]>((_, rej) => setTimeout(() => rej(new Error('timeout')), 700)),
     ]);
-    return names[0]?.replace(/\.$/, '') || null;
+    const clean = names[0]?.replace(/\.$/, '').trim();
+    if (clean && clean !== ip) return clean;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function parseNetbiosName(output: string): string | null {
+  for (const line of output.split(/\r?\n/)) {
+    // Example: "    SH4AN          <00>  UNIQUE      Registered"
+    const m = line.match(/^\s*([A-Za-z0-9._-]{1,32})\s+<00>\s+UNIQUE/i);
+    if (m && m[1] && !m[1].startsWith('WORKGROUP')) {
+      return m[1].trim();
+    }
+  }
+  return null;
+}
+
+async function netbiosLookup(ip: string, signal?: AbortSignal): Promise<string | null> {
+  if (process.platform !== 'win32' || signal?.aborted || !isValidIpv4(ip)) return null;
+  try {
+    const { stdout } = await execFileAsync('nbtstat', ['-A', ip], {
+      timeout: 1800,
+      windowsHide: true,
+      signal,
+    });
+    return parseNetbiosName(stdout);
   } catch {
     return null;
   }
+}
+
+function getLocalInterfaceMac(localIp: string | null): string | null {
+  if (!localIp) return null;
+  const ifaces = os.networkInterfaces();
+  for (const addrs of Object.values(ifaces)) {
+    if (!addrs) continue;
+    const match = addrs.find((a) => a.family === 'IPv4' && a.address === localIp);
+    if (match?.mac) return normalizeMac(match.mac);
+  }
+  return null;
+}
+
+export interface CandidateDevice {
+  ipAddress: string | null;
+  macAddress: string | null;
+  hostname: string | null;
+  vendor: string | null;
+  rawType: string | null;
+  sources: Set<string>;
+  rttMs: number | null;
+  mdnsServices: string[];
+}
+
+export function mergeCandidate(
+  candidates: Map<string, CandidateDevice>,
+  info: {
+    ipAddress?: string | null;
+    macAddress?: string | null;
+    hostname?: string | null;
+    vendor?: string | null;
+    rawType?: string | null;
+    source: string;
+    rttMs?: number | null;
+    mdnsServices?: string[];
+  },
+): void {
+  const mac = normalizeMac(info.macAddress);
+  const ip = info.ipAddress && isValidIpv4(info.ipAddress) ? info.ipAddress : null;
+  if (!mac && !ip) return;
+
+  let targetKey: string | null = null;
+  let entry: CandidateDevice | undefined;
+
+  if (mac) {
+    const macKey = `mac:${mac}`;
+    if (candidates.has(macKey)) {
+      targetKey = macKey;
+      entry = candidates.get(macKey);
+    } else if (ip && candidates.has(`ip:${ip}`)) {
+      // Promote IP-only entry once its MAC is discovered
+      entry = candidates.get(`ip:${ip}`);
+      candidates.delete(`ip:${ip}`);
+      targetKey = macKey;
+      candidates.set(macKey, entry!);
+    } else {
+      for (const [k, existing] of candidates.entries()) {
+        if (existing.macAddress === mac || (ip && existing.ipAddress === ip && !existing.macAddress)) {
+          entry = existing;
+          candidates.delete(k);
+          targetKey = macKey;
+          candidates.set(macKey, entry);
+          break;
+        }
+      }
+    }
+    if (!entry) {
+      targetKey = macKey;
+    }
+  } else if (ip) {
+    // No MAC in this observation (e.g. ICMP / mDNS) — ALWAYS match an existing entry sharing this IP first!
+    for (const [k, existing] of candidates.entries()) {
+      if (existing.ipAddress === ip) {
+        targetKey = k;
+        entry = existing;
+        break;
+      }
+    }
+    if (!entry) {
+      targetKey = `ip:${ip}`;
+    }
+  }
+
+  if (!entry) {
+    entry = {
+      ipAddress: ip,
+      macAddress: mac,
+      hostname: null,
+      vendor: null,
+      rawType: null,
+      sources: new Set(),
+      rttMs: null,
+      mdnsServices: [],
+    };
+    candidates.set(targetKey!, entry);
+  }
+
+  if (ip) entry.ipAddress = ip;
+  if (mac) entry.macAddress = mac;
+  if (info.hostname) {
+    const isGeneric = info.hostname === 'Default Gateway';
+    if (!entry.hostname || (!isGeneric && entry.hostname === 'Default Gateway')) {
+      entry.hostname = info.hostname;
+    }
+  }
+  if (info.vendor && !entry.vendor) entry.vendor = info.vendor;
+  if (info.rawType && !entry.rawType) entry.rawType = info.rawType;
+  if (info.rttMs !== null && info.rttMs !== undefined) entry.rttMs = info.rttMs;
+  if (info.mdnsServices) {
+    for (const s of info.mdnsServices) {
+      if (!entry.mdnsServices.includes(s)) entry.mdnsServices.push(s);
+    }
+  }
+  entry.sources.add(info.source);
 }
 
 function buildSubnetHosts(localIp: string, subnetMask: string, maxHosts = 254): string[] {
@@ -107,17 +266,6 @@ export function deriveIdentityKey(ipAddress: string | null, macAddress: string |
   };
 }
 
-interface CandidateDevice {
-  ipAddress: string | null;
-  macAddress: string | null;
-  hostname: string | null;
-  vendor: string | null;
-  rawType: string | null;
-  sources: Set<string>;
-  rttMs: number | null;
-  mdnsServices: string[];
-}
-
 export class DiscoveryEngine {
   constructor(
     private readonly prisma: PrismaClient,
@@ -139,58 +287,7 @@ export class DiscoveryEngine {
       rttMs?: number | null;
       mdnsServices?: string[];
     }) => {
-      const mac = normalizeMac(info.macAddress);
-      const ip = info.ipAddress && isValidIpv4(info.ipAddress) ? info.ipAddress : null;
-      if (!mac && !ip) return;
-
-      const key = mac ? `mac:${mac}` : `ip:${ip}`;
-      let entry = candidates.get(key);
-      if (!entry && ip) {
-        // Merge with an existing IP-only entry if we just learned its MAC
-        const ipKey = `ip:${ip}`;
-        if (candidates.has(ipKey)) {
-          entry = candidates.get(ipKey)!;
-          candidates.delete(ipKey);
-          entry.macAddress = mac ?? entry.macAddress;
-          candidates.set(key, entry);
-        }
-      }
-      if (!entry && mac) {
-        // Also find any entry that shares this IP
-        for (const existing of candidates.values()) {
-          if (existing.macAddress === mac) {
-            entry = existing;
-            break;
-          }
-        }
-      }
-
-      if (!entry) {
-        entry = {
-          ipAddress: ip,
-          macAddress: mac,
-          hostname: null,
-          vendor: null,
-          rawType: null,
-          sources: new Set(),
-          rttMs: null,
-          mdnsServices: [],
-        };
-        candidates.set(key, entry);
-      }
-
-      if (ip) entry.ipAddress = ip;
-      if (mac) entry.macAddress = mac;
-      if (info.hostname && !entry.hostname) entry.hostname = info.hostname;
-      if (info.vendor && !entry.vendor) entry.vendor = info.vendor;
-      if (info.rawType && !entry.rawType) entry.rawType = info.rawType;
-      if (info.rttMs !== null && info.rttMs !== undefined) entry.rttMs = info.rttMs;
-      if (info.mdnsServices) {
-        for (const s of info.mdnsServices) {
-          if (!entry.mdnsServices.includes(s)) entry.mdnsServices.push(s);
-        }
-      }
-      entry.sources.add(info.source);
+      mergeCandidate(candidates, info);
       sourcesUsed.add(info.source);
     };
 
@@ -228,13 +325,22 @@ export class DiscoveryEngine {
       }
     }
 
-    // 3. Ensure gateway & local host are present
+    // 3. Ensure gateway & local host (this PC) are always seeded with real MAC & hostname
     if (profile.gatewayIp) {
       upsertCandidate({
         ipAddress: profile.gatewayIp,
         macAddress: profile.gatewayMac,
         hostname: 'Default Gateway',
         rawType: 'router',
+        source: 'discovery:neighbor',
+      });
+    }
+    if (profile.localIp) {
+      upsertCandidate({
+        ipAddress: profile.localIp,
+        macAddress: getLocalInterfaceMac(profile.localIp),
+        hostname: os.hostname(),
+        rawType: 'computer',
         source: 'discovery:neighbor',
       });
     }
@@ -272,9 +378,12 @@ export class DiscoveryEngine {
       }
     }
 
-    // 5. Optional mDNS discovery (hostnames & device services)
+    // 5. Optional mDNS discovery (hostnames, Apple/iPhone services & reverse PTR)
     if (opts.enableMdnsDiscovery && !opts.signal?.aborted) {
-      const mdnsRecords = await runMdnsDiscovery(2000, opts.signal);
+      const targetIps = Array.from(candidates.values())
+        .map((c) => c.ipAddress)
+        .filter((ip): ip is string => Boolean(ip));
+      const mdnsRecords = await runMdnsDiscovery(2400, opts.signal, targetIps);
       for (const rec of mdnsRecords.values()) {
         upsertCandidate({
           ipAddress: rec.ipAddress,
@@ -285,12 +394,27 @@ export class DiscoveryEngine {
       }
     }
 
-    // 6. Persist discovered devices strictly scoped to profile.id
-    const now = new Date();
+    // 6. Clean up any legacy duplicate ip:<ip> rows when we now know the MAC for that IP
     const existingDevices = await this.prisma.device.findMany({
       where: { networkProfileId: profile.id },
     });
-    const byIdentity = new Map(existingDevices.map((d) => [d.identityKey, d]));
+    const staleIdsToDelete: string[] = [];
+    for (const cand of candidates.values()) {
+      if (!cand.macAddress || !cand.ipAddress) continue;
+      const stale = existingDevices.find((d) => d.identityKey === `ip:${cand.ipAddress}`);
+      if (stale) staleIdsToDelete.push(stale.id);
+    }
+    if (staleIdsToDelete.length > 0) {
+      await this.prisma.device.deleteMany({
+        where: { id: { in: staleIdsToDelete } },
+      });
+    }
+
+    const activeExisting = existingDevices.filter((d) => !staleIdsToDelete.includes(d.id));
+
+    // 7. Persist discovered devices strictly scoped to profile.id
+    const now = new Date();
+    const byIdentity = new Map(activeExisting.map((d) => [d.identityKey, d]));
     const seenIds = new Set<string>();
 
     let newDevices = 0;
@@ -301,9 +425,44 @@ export class DiscoveryEngine {
       const { identityKey, isRandom } = deriveIdentityKey(cand.ipAddress, cand.macAddress);
       const existing = byIdentity.get(identityKey);
 
-      let hostname = cand.hostname || existing?.hostname || null;
-      if (!hostname && cand.ipAddress) {
-        hostname = await reverseDns(cand.ipAddress);
+      const primarySource = Array.from(cand.sources)[0] || 'discovery:arp';
+
+      // Prefer real clean hostname over stale/garbled mDNS service-IDs (e.g. "*@fe80::...-supportsRP-24")
+      const cleanCandHost =
+        cand.hostname && cand.hostname !== 'Default Gateway' && isCleanHostname(cand.hostname)
+          ? cand.hostname
+          : null;
+      const cleanExistingHost =
+        existing?.hostname && existing.hostname !== 'Default Gateway' && isCleanHostname(existing.hostname)
+          ? existing.hostname
+          : null;
+
+      let hostname = cleanCandHost || cleanExistingHost || (cand.hostname === 'Default Gateway' ? 'Default Gateway' : null);
+
+      if ((!hostname || hostname === 'Default Gateway') && cand.ipAddress && cand.ipAddress !== profile.localIp) {
+        const ptrName = await reverseDns(cand.ipAddress, profile.gatewayIp);
+        if (isCleanHostname(ptrName)) hostname = ptrName;
+      }
+      if ((!hostname || hostname === 'Default Gateway') && cand.ipAddress && cand.ipAddress !== profile.localIp && cand.ipAddress !== profile.gatewayIp) {
+        const nbName = await netbiosLookup(cand.ipAddress, opts.signal);
+        if (isCleanHostname(nbName)) hostname = nbName;
+      }
+
+      // Detect secondary gateway / mesh / modem interface sharing the gateway's exact OUI prefix (e.g. Dialog 4G CPE .1 + .2)
+      const gwPrefix = profile.gatewayMac ? profile.gatewayMac.slice(0, 8) : null;
+      const isSecondaryGatewayNode = Boolean(
+        gwPrefix &&
+          cand.macAddress &&
+          cand.macAddress.startsWith(gwPrefix) &&
+          cand.ipAddress &&
+          cand.ipAddress !== profile.gatewayIp &&
+          cand.ipAddress !== profile.localIp &&
+          /\.(2|254)$/.test(cand.ipAddress),
+      );
+
+      if (!hostname && isSecondaryGatewayNode) {
+        hostname = 'Router / AP Node';
+        cand.rawType = 'ap';
       }
 
       const vendor = cand.vendor || lookupVendor(cand.macAddress) || existing?.vendor || null;
@@ -312,11 +471,27 @@ export class DiscoveryEngine {
         gatewayIp: profile.gatewayIp,
         hostname,
         vendor,
-        rawType: cand.rawType,
+        rawType: isSecondaryGatewayNode ? 'ap' : cand.rawType,
         mdnsServices: cand.mdnsServices,
       });
 
-      const primarySource = Array.from(cand.sources)[0] || 'discovery:arp';
+      // Clearer honest fallback label for Apple devices identified via mDNS service records
+      // (including legacy raw Apple service-IDs like "*@fe80::...-supportsRP-24" saved in earlier scans)
+      const isAppleMdnsSignature =
+        cand.mdnsServices.some((s) => /apple|companion-link|raop|airplay|hap/i.test(s)) ||
+        /supportsrp|@fe80::/i.test(cand.hostname ?? '') ||
+        /supportsrp|@fe80::/i.test(existing?.hostname ?? '');
+
+      if (!hostname && (deviceType === 'phone' || isAppleMdnsSignature) && isAppleMdnsSignature) {
+        hostname = 'iPhone / Apple Device';
+      }
+
+      const finalDeviceType =
+        deviceType !== 'unknown'
+          ? deviceType
+          : isAppleMdnsSignature
+            ? 'phone'
+            : existing?.deviceType ?? 'unknown';
 
       if (existing) {
         const wasOffline = existing.status === 'offline';
@@ -328,7 +503,8 @@ export class DiscoveryEngine {
             isRandomizedMac: isRandom,
             hostname,
             vendor,
-            deviceType: existing.deviceType !== 'unknown' && deviceType === 'unknown' ? existing.deviceType : deviceType,
+            deviceType: finalDeviceType,
+            isKnown: existing.isKnown || isSecondaryGatewayNode || cand.ipAddress === profile.localIp || cand.ipAddress === profile.gatewayIp,
             status: 'online',
             missedScans: 0,
             discoverySource: primarySource,
@@ -371,9 +547,9 @@ export class DiscoveryEngine {
             macAddress: cand.macAddress,
             isRandomizedMac: isRandom,
             vendor,
-            deviceType,
+            deviceType: finalDeviceType,
             status: 'online',
-            isKnown: cand.ipAddress === profile.gatewayIp,
+            isKnown: cand.ipAddress === profile.gatewayIp || cand.ipAddress === profile.localIp || isSecondaryGatewayNode,
             missedScans: 0,
             discoverySource: primarySource,
             firstSeenAt: now,
@@ -417,7 +593,7 @@ export class DiscoveryEngine {
     let offlineDevices = 0;
     const graceLimit = Math.max(2, opts.offlineGraceScans || 3);
 
-    for (const dev of existingDevices) {
+    for (const dev of activeExisting) {
       if (seenIds.has(dev.id)) continue;
       const nextMissed = dev.missedScans + 1;
       const nextStatus = nextMissed >= graceLimit ? 'offline' : dev.status === 'offline' ? 'offline' : 'idle';

@@ -215,10 +215,10 @@ export function inferDeviceType(params: {
   if (/\b(xbox|playstation|ps4|ps5|nintendo|switch)\b/.test(hay)) return 'console';
   if (/\b(appletv|apple-tv|chromecast|roku|firetv|shield|smart-?tv|bravia|webos|tizen|_airplay|_googlecast)\b/.test(hay)) return 'tv';
   if (/\b(ipad|tablet|tab-)\b/.test(hay)) return 'tablet';
-  if (/\b(iphone|android|pixel|galaxy|oneplus|xiaomi|phone|redmi|poco)\b/.test(hay)) return 'phone';
+  if (/\b(iphone|android|pixel|galaxy|oneplus|xiaomi|phone|redmi|poco|a05|a14|a15|a54|a55|samsung-sm)\b/.test(hay)) return 'phone';
   if (/\b(esp32|esp8266|espressif|hue|echo|alexa|shelly|tuya|sonoff|smartplug|iot|nest|homepod)\b/.test(hay)) return 'iot';
   if (/\b(server|proxmox|esxi|vmware|hyper-v|ubuntu|debian|raspberrypi|raspberry|docker|k8s)\b/.test(hay)) return 'server';
-  if (/\b(macbook|imac|desktop|laptop|thinkpad|dell|lenovo|hp|surface|windows|pc|workstation|intel)\b/.test(hay)) return 'computer';
+  if (/\b(computer|macbook|imac|desktop|laptop|thinkpad|dell|lenovo|hp|surface|windows|pc|workstation|intel)\b/.test(hay)) return 'computer';
 
   return 'unknown';
 }

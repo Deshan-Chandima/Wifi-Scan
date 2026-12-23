@@ -8,7 +8,8 @@ import {
 } from '../../apps/backend/src/discovery/parsers';
 import { inferDeviceType, lookupVendor } from '../../apps/backend/src/discovery/oui';
 import { buildNetworkFingerprint } from '../../apps/backend/src/discovery/networkDetector';
-import { deriveIdentityKey } from '../../apps/backend/src/discovery/discoveryEngine';
+import { deriveIdentityKey, mergeCandidate, parseNetbiosName, type CandidateDevice } from '../../apps/backend/src/discovery/discoveryEngine';
+import { isCleanHostname } from '../../apps/backend/src/discovery/mdns';
 
 describe('discovery parsers & identity', () => {
   it('parses Windows netsh wlan show interfaces output', () => {
@@ -99,5 +100,44 @@ Ethernet adapter Ethernet:
       interfaceName: 'Wi-Fi',
     });
     expect(a).not.toBe(b);
+  });
+
+  it('deduplicates ARP, ICMP, and mDNS observations for the same IP with zero duplicates', () => {
+    const candidates = new Map<string, CandidateDevice>();
+    mergeCandidate(candidates, { ipAddress: '192.168.8.188', macAddress: 'AA:D5:2E:14:90:19', source: 'discovery:arp' });
+    mergeCandidate(candidates, { ipAddress: '192.168.8.188', source: 'discovery:icmp', rttMs: 3.1 });
+    mergeCandidate(candidates, { ipAddress: '192.168.8.188', hostname: 'iPhone', source: 'discovery:mdns' });
+    expect(candidates.size).toBe(1);
+    const dev = Array.from(candidates.values())[0];
+    expect(dev.macAddress).toBe('AA:D5:2E:14:90:19');
+    expect(dev.hostname).toBe('iPhone');
+    expect(dev.rttMs).toBe(3.1);
+
+    // Also promotes IP-only entry once MAC arrives
+    mergeCandidate(candidates, { ipAddress: '192.168.8.148', source: 'discovery:icmp' });
+    mergeCandidate(candidates, { ipAddress: '192.168.8.148', macAddress: 'E8:9C:25:4A:9E:7E', hostname: 'Sh4aN', source: 'discovery:neighbor' });
+    expect(candidates.size).toBe(2);
+    const pc = candidates.get('mac:E8:9C:25:4A:9E:7E');
+    expect(pc?.hostname).toBe('Sh4aN');
+  });
+
+  it('parses Windows NetBIOS nbtstat -A hostnames', () => {
+    const sample = `
+    Name               Type         Status
+    ---------------------------------------------
+    SH4AN          <00>  UNIQUE      Registered
+    WORKGROUP      <00>  GROUP       Registered
+    SH4AN          <20>  UNIQUE      Registered
+`;
+    expect(parseNetbiosName(sample)).toBe('SH4AN');
+  });
+
+  it('filters out garbled Apple/RAOP mDNS service-ID hostnames', () => {
+    expect(isCleanHostname('a0:fb:c5:35:62:af@fe80::a2fb:c5ff:fe35:62af-supportsRP-24')).toBe(false);
+    expect(isCleanHostname('_companion-link')).toBe(false);
+    expect(isCleanHostname('192.168.8.188')).toBe(false);
+    expect(isCleanHostname('iPhone')).toBe(true);
+    expect(isCleanHostname('Oshan-s-A05s')).toBe(true);
+    expect(isCleanHostname('Sh4aN')).toBe(true);
   });
 });

@@ -61,11 +61,24 @@ function readDnsName(buf: Buffer, offset: number): { name: string; nextOffset: n
   return { name: labels.join('.'), nextOffset: endOffset };
 }
 
+export function isCleanHostname(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const s = raw.trim();
+  if (!s || s.length < 2 || s.length > 63) return false;
+  if (s.startsWith('_')) return false;
+  // Filter out Apple RAOP / companion-link / AirPlay service-IDs like "a0:fb:c5:...@fe80::...-supportsRP-24"
+  if (/@|fe80::|supportsrp|_[a-z0-9-]+\._/i.test(s)) return false;
+  if (/^[0-9a-f]{2}([:-][0-9a-f]{2}){4,}/i.test(s)) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return false;
+  if (/^[0-9a-f]{12,}$/i.test(s)) return false;
+  return true;
+}
+
 export function parseMdnsPacket(buf: Buffer): { hostnames: string[]; services: string[]; ips: string[] } {
-  const hostnames: string[] = [];
+  const cleanHostnames: string[] = [];
   const services: string[] = [];
   const ips: string[] = [];
-  if (buf.length < 12) return { hostnames, services, ips };
+  if (buf.length < 12) return { hostnames: cleanHostnames, services, ips };
 
   const qdCount = buf.readUInt16BE(4);
   const anCount = buf.readUInt16BE(6);
@@ -76,7 +89,7 @@ export function parseMdnsPacket(buf: Buffer): { hostnames: string[]; services: s
   for (let i = 0; i < qdCount; i++) {
     const q = readDnsName(buf, offset);
     offset = q.nextOffset + 4;
-    if (offset > buf.length) return { hostnames, services, ips };
+    if (offset > buf.length) return { hostnames: cleanHostnames, services, ips };
   }
 
   const totalRr = anCount + nsCount + arCount;
@@ -91,41 +104,69 @@ export function parseMdnsPacket(buf: Buffer): { hostnames: string[]; services: s
     if (offset + rdLength > buf.length) break;
 
     if (type === 1 && rdLength === 4) {
-      // A record
+      // A record — highest quality ".local" device hostname
       ips.push(`${buf[offset]}.${buf[offset + 1]}.${buf[offset + 2]}.${buf[offset + 3]}`);
       if (nameRes.name.endsWith('.local')) {
-        hostnames.push(nameRes.name.replace(/\.local$/i, ''));
+        const clean = nameRes.name.replace(/\.local$/i, '').trim();
+        if (isCleanHostname(clean)) cleanHostnames.unshift(clean);
       }
     } else if (type === 12) {
-      // PTR record
+      // PTR record (either service instance or reverse in-addr.arpa -> hostname.local)
       const ptr = readDnsName(buf, offset);
-      if (ptr.name) services.push(ptr.name);
+      if (ptr.name) {
+        services.push(ptr.name);
+        if (nameRes.name.toLowerCase().endsWith('.in-addr.arpa')) {
+          const cleanHost = ptr.name.replace(/\.local\.?$/i, '').replace(/\.$/, '').trim();
+          if (isCleanHostname(cleanHost)) cleanHostnames.unshift(cleanHost);
+          const rev = nameRes.name.replace(/\.in-addr\.arpa\.?$/i, '').split('.').reverse().join('.');
+          if (/^\d+\.\d+\.\d+\.\d+$/.test(rev)) ips.push(rev);
+        } else if (ptr.name.includes('._')) {
+          const instance = ptr.name.split('._')[0]?.trim();
+          if (isCleanHostname(instance)) {
+            cleanHostnames.push(instance!);
+          }
+        }
+      }
     } else if (type === 33 && rdLength > 6) {
-      // SRV record
+      // SRV record — target hostname.local
       const target = readDnsName(buf, offset + 6);
       if (target.name) {
-        hostnames.push(target.name.replace(/\.local$/i, ''));
+        const clean = target.name.replace(/\.local$/i, '').trim();
+        if (isCleanHostname(clean)) cleanHostnames.unshift(clean);
       }
     }
 
     offset += rdLength;
   }
 
-  return { hostnames, services, ips };
+  return { hostnames: cleanHostnames, services, ips };
 }
 
 const DEFAULT_SERVICES = [
   '_services._dns-sd._udp.local',
   '_http._tcp.local',
   '_workstation._tcp.local',
+  '_device-info._tcp.local',
+  '_companion-link._tcp.local',
+  '_apple-mobdev2._tcp.local',
   '_airplay._tcp.local',
+  '_raop._tcp.local',
   '_googlecast._tcp.local',
+  '_hap._tcp.local',
   '_ipp._tcp.local',
+  '_smb._tcp.local',
 ];
+
+function ipv4ToReversePtr(ip: string): string | null {
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  return `${parts[3]}.${parts[2]}.${parts[1]}.${parts[0]}.in-addr.arpa`;
+}
 
 export async function runMdnsDiscovery(
   timeoutMs = 2500,
   signal?: AbortSignal,
+  targetIps: string[] = [],
 ): Promise<Map<string, MdnsDiscoveryRecord>> {
   const results = new Map<string, MdnsDiscoveryRecord>();
   if (signal?.aborted) return results;
@@ -188,6 +229,17 @@ export async function runMdnsDiscovery(
           socket.send(packet, 5353, '224.0.0.251');
         } catch {
           // ignore multicast send failures on restricted networks
+        }
+      }
+      // Also send reverse PTR queries for discovered LAN IPs (resolves iPhone/Mac/Linux .local names)
+      for (const ip of targetIps.slice(0, 40)) {
+        const ptrName = ipv4ToReversePtr(ip);
+        if (!ptrName) continue;
+        const packet = buildPtrQuery(ptrName);
+        try {
+          socket.send(packet, 5353, '224.0.0.251');
+        } catch {
+          // ignore
         }
       }
     });
